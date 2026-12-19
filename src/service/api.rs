@@ -184,13 +184,27 @@ pub(crate) async fn run_api_on_listener(listener: TcpListener, state: ApiState) 
         .context("api server failed")
 }
 
+/// Compares two byte strings without returning early at the first mismatch,
+/// so response timing doesn't reveal how much of a guessed token was right.
+/// (The length is not secret: it only reveals the token's size.)
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let difference = left
+        .iter()
+        .zip(right)
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+    std::hint::black_box(difference) == 0
+}
+
 async fn require_api_token(State(token): State<String>, request: Request, next: Next) -> Response {
     let expected = format!("Bearer {token}");
     let authorized = request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value == expected);
+        .is_some_and(|value| constant_time_eq(value.as_bytes(), expected.as_bytes()));
 
     if authorized {
         next.run(request).await
@@ -1090,6 +1104,15 @@ fn tail_lines(content: &str, max_lines: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constant_time_eq_matches_only_identical_bytes() {
+        assert!(constant_time_eq(b"Bearer secret", b"Bearer secret"));
+        assert!(!constant_time_eq(b"Bearer secret", b"Bearer secreT"));
+        assert!(!constant_time_eq(b"Bearer secret", b"Bearer secret2"));
+        assert!(!constant_time_eq(b"", b"x"));
+        assert!(constant_time_eq(b"", b""));
+    }
     use crate::{
         config::{AlertConfig, JobConfig, JobTrigger, Schedule, ServiceConfig, ServiceSchedule},
         service::history::HistoryDb,

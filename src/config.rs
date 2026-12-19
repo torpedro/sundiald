@@ -609,6 +609,9 @@ impl SundialdConfig {
                 .push((name.clone(), *uuid));
         }
 
+        // Build every patch before touching any file, so a file that can't be
+        // patched leaves all of them unchanged.
+        let mut patches = Vec::with_capacity(missing_by_path.len());
         for (source_path, missing_jobs) in missing_by_path {
             let raw = fs::read_to_string(&source_path)
                 .with_context(|| format!("failed to read config {}", source_path.display()))?;
@@ -619,7 +622,10 @@ impl SundialdConfig {
                         source_path.display()
                     )
                 })?;
-            fs::write(&source_path, &patched).with_context(|| {
+            patches.push((source_path, patched));
+        }
+        for (source_path, patched) in patches {
+            write_file_atomically(&source_path, patched.as_bytes()).with_context(|| {
                 format!("failed to persist job uuids to {}", source_path.display())
             })?;
         }
@@ -641,6 +647,43 @@ impl SundialdConfig {
 
         Ok(config)
     }
+}
+
+/// Replaces `path` with `contents` without ever leaving it truncated or
+/// half-written: the data goes to a temp file in the same directory, is synced,
+/// and is then renamed over the original. A symlinked config is followed, so
+/// the link itself survives, and the original file's permissions are kept.
+fn write_file_atomically(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let target = fs::canonicalize(path)?;
+    let dir = target.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temp_path = dir.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
+    let permissions = fs::metadata(&target)?.permissions();
+
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        file.write_all(contents)?;
+        file.set_permissions(permissions)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp_path, &target)?;
+        // Make the rename itself durable (not supported on Windows).
+        #[cfg(unix)]
+        fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
 }
 
 fn validate_dependency_cycles(jobs: &[JobConfig]) -> Result<()> {
@@ -1453,6 +1496,81 @@ job_files:
         assert!(patched_external.contains("    uuid: "));
         assert!(patched_external.contains("    # keep this comment"));
         assert!(!root_config.contains("uuid:"));
+    }
+
+    #[test]
+    fn load_and_ensure_ids_changes_no_file_when_one_cannot_be_patched() {
+        let temp = tempfile::tempdir().unwrap();
+        // Flow-style entries can't be text-patched, so this file fails.
+        let external_path = temp.path().join("ops.yaml");
+        let external =
+            "jobs: [{name: flow-job, command: \"true\", trigger: {schedule: \"0 0 * * * *\"}}]\n";
+        std::fs::write(&external_path, external).unwrap();
+        let config_path = temp.path().join("config.yaml");
+        let root = r#"
+job_files:
+  - name: ops
+    path: ops.yaml
+jobs:
+  - name: inline-job
+    command: "true"
+    trigger:
+      schedule: "0 0 * * * *"
+"#;
+        std::fs::write(&config_path, root).unwrap();
+
+        let error = SundialdConfig::load_and_ensure_ids(&config_path).unwrap_err();
+
+        assert!(format!("{error:#}").contains("flow-job"));
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), root);
+        assert_eq!(std::fs::read_to_string(&external_path).unwrap(), external);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_and_ensure_ids_keeps_symlinks_and_permissions_and_leaves_no_temp_files() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let real_dir = temp.path().join("real");
+        std::fs::create_dir(&real_dir).unwrap();
+        let real_path = real_dir.join("config.yaml");
+        std::fs::write(
+            &real_path,
+            "jobs:\n  - name: heartbeat\n    command: \"true\"\n    trigger:\n      schedule: \"0 0 * * * *\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&real_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link_path = temp.path().join("config.yaml");
+        symlink(&real_path, &link_path).unwrap();
+
+        let config = SundialdConfig::load_and_ensure_ids(&link_path).unwrap();
+
+        assert!(config.jobs[0].uuid.is_some());
+        assert!(
+            std::fs::symlink_metadata(&link_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            std::fs::read_to_string(&real_path)
+                .unwrap()
+                .contains("    uuid: ")
+        );
+        assert_eq!(
+            std::fs::metadata(&real_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&real_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
     }
 
     #[test]

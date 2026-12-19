@@ -23,6 +23,10 @@ use crate::{
     state::{JobState, JobStatus, StateSnapshot},
 };
 
+/// How long to keep reading a finished job's stdout/stderr before giving up
+/// on a stream that a leftover background process is still holding open.
+const STREAM_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[derive(Debug)]
 pub(crate) enum JobControl {
     Signal { kind: SignalKind, expected: bool },
@@ -455,10 +459,13 @@ async fn run_job_inner(
     let mut overrun_alerted = false;
     let mut terminated_by = None;
     let mut expected_stop = false;
+    // Fixed deadline, so control messages (signals) handled by the loop
+    // below don't restart the overrun countdown.
+    let overrun_deadline = alert_threshold.map(|duration| time::Instant::now() + duration);
     let status_result = loop {
         let overrun_sleep = async {
-            match alert_threshold {
-                Some(duration) if !overrun_alerted => time::sleep(duration).await,
+            match overrun_deadline {
+                Some(deadline) if !overrun_alerted => time::sleep_until(deadline).await,
                 _ => std::future::pending::<()>().await,
             }
         };
@@ -541,15 +548,35 @@ async fn run_job_inner(
         }
     };
 
+    // A process the command left running in the background (e.g. `cmd &`)
+    // can keep stdout/stderr open long after the shell exited. Give the
+    // streams a short grace period to drain, then stop waiting so the run
+    // still completes; the capture task keeps copying output in the
+    // background until the stream closes.
+    let drain_deadline = time::Instant::now() + STREAM_DRAIN_GRACE;
     for stream_task in [stdout_task, stderr_task].into_iter().flatten() {
         let (stream, task) = stream_task;
-        match task.await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
+        match time::timeout_at(drain_deadline, task).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(error))) => {
                 internal_errors.push(format!("failed to capture child {stream}: {error:#}"));
             }
-            Err(error) => {
+            Ok(Err(error)) => {
                 internal_errors.push(format!("child {stream} capture task failed: {error}"));
+            }
+            Err(_) => {
+                super::log_service_event(
+                    &service_log,
+                    format!(
+                        "{} job_stream_still_open job={} stream={} note=\"a background process still holds the stream; not waiting for it\"{}",
+                        Local::now().to_rfc3339(),
+                        job.name,
+                        stream,
+                        trigger.log_suffix()
+                    ),
+                    emit_stdout,
+                )
+                .await;
             }
         }
     }
@@ -1207,6 +1234,137 @@ mod tests {
         );
         let mut entries = tokio::fs::read_dir(&alert.event_dir).await.unwrap();
         assert!(entries.next_entry().await.unwrap().is_some());
+    }
+
+    fn test_alert(dir: &std::path::Path) -> AlertConfig {
+        AlertConfig {
+            log: dir.join("alerts.log"),
+            event_dir: dir.join("alerts"),
+            retention_days: 0,
+            command: None,
+            pushover: None,
+            flares: None,
+        }
+    }
+
+    async fn count_alert_events(alert: &AlertConfig) -> usize {
+        let Ok(mut entries) = tokio::fs::read_dir(&alert.event_dir).await else {
+            return 0;
+        };
+        let mut count = 0;
+        while entries.next_entry().await.unwrap().is_some() {
+            count += 1;
+        }
+        count
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn job_completes_when_a_background_process_keeps_its_output_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let job_id = Uuid::new_v4();
+        let job = JobConfig {
+            uuid: Some(job_id),
+            name: "spawner".to_string(),
+            // The shell exits at once, but `sleep` inherits stdout/stderr.
+            command: "sleep 20 & echo started".to_string(),
+            trigger: JobTrigger::Manual,
+            alert_if_running_for_longer_than: None,
+            group: None,
+            env: HashMap::new(),
+            source_path: None,
+        };
+        let history = HistoryDb::open(temp.path()).await.unwrap();
+        let state = Arc::new(Mutex::new(StateSnapshot::new(Vec::new())));
+        let (_control_tx, control_rx) = mpsc::unbounded_channel();
+
+        let started = std::time::Instant::now();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            run_job_inner(
+                job,
+                temp.path().join("logs"),
+                temp.path().join("sundiald.log"),
+                test_alert(temp.path()),
+                temp.path().to_path_buf(),
+                history,
+                Arc::clone(&state),
+                control_rx,
+                false,
+                RunTrigger::Manual,
+                ProcessKind::Job,
+            ),
+        )
+        .await
+        .expect("job should finish without waiting for the background process")
+        .unwrap();
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(12));
+        let snapshot = state.lock().await;
+        let job_state = snapshot
+            .jobs
+            .iter()
+            .find(|job| job.uuid == job_id)
+            .expect("job state should be persisted");
+        assert!(matches!(job_state.status, JobStatus::Succeeded));
+        let service_log = tokio::fs::read_to_string(temp.path().join("sundiald.log"))
+            .await
+            .unwrap();
+        assert!(service_log.contains("job_stream_still_open job=spawner stream=stdout"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn signals_do_not_postpone_the_overrun_alert() {
+        let temp = tempfile::tempdir().unwrap();
+        let alert = test_alert(temp.path());
+        let job = JobConfig {
+            uuid: Some(Uuid::new_v4()),
+            name: "stubborn".to_string(),
+            // Ignores SIGTERM (inherited by `sleep`) and outlives the threshold.
+            command: "trap '' TERM; sleep 3".to_string(),
+            trigger: JobTrigger::Manual,
+            alert_if_running_for_longer_than: Some("2s".to_string()),
+            group: None,
+            env: HashMap::new(),
+            source_path: None,
+        };
+        let history = HistoryDb::open(temp.path()).await.unwrap();
+        let state = Arc::new(Mutex::new(StateSnapshot::new(Vec::new())));
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        // A signal every 500ms would keep restarting a 2s countdown forever.
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                if control_tx
+                    .send(JobControl::Signal {
+                        kind: SignalKind::Term,
+                        expected: false,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        run_job_inner(
+            job,
+            temp.path().join("logs"),
+            temp.path().join("sundiald.log"),
+            alert.clone(),
+            temp.path().to_path_buf(),
+            history,
+            state,
+            control_rx,
+            false,
+            RunTrigger::Manual,
+            ProcessKind::Job,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(count_alert_events(&alert).await, 1);
     }
 
     // Signalling a process group is unix-only; the stub returns an error elsewhere.

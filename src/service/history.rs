@@ -284,7 +284,11 @@ fn migrate_trigger_kind_constraint(connection: &Connection) -> Result<()> {
         return Ok(());
     }
 
-    connection.execute_batch(
+    // Run the table rebuild in one transaction: if anything fails or the
+    // process dies midway, SQLite rolls back and the original table (and all
+    // of its history) is left exactly as it was.
+    let transaction = connection.unchecked_transaction()?;
+    transaction.execute_batch(
         r#"
         DROP INDEX IF EXISTS idx_job_runs_job_uuid_triggered_at;
         DROP INDEX IF EXISTS idx_job_runs_triggered_at;
@@ -343,6 +347,7 @@ fn migrate_trigger_kind_constraint(connection: &Connection) -> Result<()> {
             ON job_runs(triggered_at);
         "#,
     )?;
+    transaction.commit()?;
     Ok(())
 }
 
@@ -656,6 +661,53 @@ mod tests {
             .unwrap();
 
         assert_eq!(trigger_kind, "schedule");
+    }
+
+    #[tokio::test]
+    async fn failed_trigger_kind_migration_keeps_the_original_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("history.sqlite3");
+        let connection = Connection::open(&path).unwrap();
+        // 'bogus' passes the old constraint but not the new one, so the
+        // migration's INSERT fails partway through the table rebuild.
+        connection
+            .execute_batch(
+                r#"
+                CREATE TABLE job_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_uuid TEXT NOT NULL,
+                    job_name TEXT NOT NULL,
+                    job_group TEXT,
+                    trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('automatic', 'manual', 'bogus')),
+                    triggered_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    duration_ms INTEGER,
+                    exit_code INTEGER
+                );
+                INSERT INTO job_runs (job_uuid, job_name, trigger_kind, triggered_at)
+                VALUES ('a63d6b30-d69d-4e08-946e-1ad554d0d541', 'heartbeat', 'automatic', '2026-01-01T00:00:00+00:00'),
+                       ('a63d6b30-d69d-4e08-946e-1ad554d0d541', 'heartbeat', 'bogus', '2026-01-02T00:00:00+00:00');
+                "#,
+            )
+            .unwrap();
+        drop(connection);
+
+        assert!(HistoryDb::open(temp.path()).await.is_err());
+
+        let connection = Connection::open(path).unwrap();
+        let rows: i64 = connection
+            .query_row("SELECT COUNT(*) FROM job_runs", [], |row| row.get(0))
+            .unwrap();
+        let old_table: Option<String> = connection
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE name = 'job_runs_old'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(rows, 2);
+        assert!(old_table.is_none());
     }
 
     #[tokio::test]

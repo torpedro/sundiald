@@ -19,3 +19,10 @@ Tests use temporary config, state, and history directories; they do not write to
 Coverage includes schedule and window transitions, job and service lifecycles,
 missed-tick policies, config validation and reload, UUID write-back, SQLite history
 across restarts, and the HTTP API.
+
+Release-helper regression tests use temporary local Git repositories and mock
+Cargo/registry operations; they never publish or contact a remote service:
+
+```sh
+python3 -B -m unittest discover -s scripts -p 'test_*.py'
+```

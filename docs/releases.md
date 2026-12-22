@@ -47,33 +47,79 @@ aside. Update the README and examples for any changed behavior. Make sure
 `CHANGELOG.md` records everything in this release under `## Unreleased`, including
 migration steps for breaking changes; those entries become the release notes.
 
-Set the version and update the changelog in one step:
+### Interactive helper
+
+The helper requires Python 3 (standard library only), Git, Cargo, rustfmt, and
+Clippy. Start on `main` with a clean working tree and full Git history. Local
+`main` must match `origin/main`. Commit your code, documentation, and changelog
+updates and push them before starting.
 
 ```sh
-./scripts/make_release.sh
+./scripts/make_release.sh patch --dry-run
+./scripts/make_release.sh patch
 ```
 
-It shows the current version, offers the next patch/minor/major or a custom one,
-edits `Cargo.toml`, refreshes `Cargo.lock`, offers to move the changelog entries
-under the new heading, and offers to commit. It then runs the packaging dry run from
-step 3 and offers to publish (step 4) and tag (step 5), in that order, so you can
-drive the whole release from it or stop at any prompt.
+Use `minor`, `major`, or an explicit version instead of `patch`, or omit the
+argument to choose interactively. Versions must increase; build metadata is not
+accepted. A patch bump from a prerelease selects its stable version.
 
-Then run the checks:
+The helper checks the remote branch, existing tags, and crates.io before cloning
+the checkout into a temporary directory. In that clone it updates `Cargo.toml`
+and `Cargo.lock`, moves `## Unreleased` entries under a dated version heading,
+and runs formatting, strict Clippy, tests, and package verification. Build output
+stays in the temporary clone, including when `CARGO_TARGET_DIR` is set. Only this
+disposable preparation clone uses `--allow-dirty` for package verification.
+
+After verification, it displays the release diff, commit-based notes, and the
+remaining actions. `--dry-run` stops here without changing the checkout, pushing,
+uploading, or tagging; it still needs network access for registry and remote
+checks and may download dependencies.
+
+A normal run asks once, **Proceed with release?**, then:
+
+1. Applies the verified version/changelog changes and commits as `sundiald VERSION`.
+2. Pushes that exact commit to `origin/main`.
+3. Publishes to crates.io.
+4. Creates an annotated `vVERSION` tag and pushes it to `origin`.
+
+It checks that the committed source matches what was verified and stops if the
+branch, working tree, or remote changes unexpectedly. Declining confirmation or
+failing verification leaves the original checkout unchanged. A failed later step
+may leave a release commit, upload, or tag already completed.
+
+To continue after such a stop, keep the release commit at HEAD and run:
 
 ```sh
-cargo check
-cargo fmt --check
-cargo test --locked
+./scripts/make_release.sh --resume
+```
+
+Resume repeats verification without bumping the version. If crates.io already
+has that version, the helper checks the uploaded crate's recorded Git commit
+before skipping publication. Existing tags must point to the same commit. It
+performs only the remaining actions, or reports `Release already complete.`
+Use `--resume --dry-run` to inspect the remaining work without making changes.
+
+For an authentication failure, follow the helper's `cargo login` instructions;
+never include a token in the repository or command history. After successful
+publication and tagging, continue with the GitHub announcement in step 5 and the
+public installation check in step 6. The helper does not create a GitHub release
+or install the public crate.
+
+### Manual preparation
+
+If releasing without the helper, update `Cargo.toml`, run `cargo check` to refresh
+`Cargo.lock`, and move the changelog entries under a dated version heading. Then:
+
+```sh
+cargo fmt --all --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --all-targets --locked
 git diff --check
-git diff -- Cargo.toml Cargo.lock
+git diff -- Cargo.toml Cargo.lock CHANGELOG.md
 ```
 
 Keep `Cargo.lock` committed. Review unexpected dependency changes; a version bump
-does not require a general `cargo update`.
-
-If you declined the script's commit prompt, stage `Cargo.toml`, `Cargo.lock`,
-`CHANGELOG.md`, and any release documentation changes explicitly, then commit:
+does not require a general `cargo update`. Stage release files explicitly:
 
 ```sh
 git add Cargo.toml Cargo.lock CHANGELOG.md
@@ -82,7 +128,7 @@ git status --short
 ```
 
 The final status output should be empty. Keep this commit checked out through
-publishing and tagging.
+publishing and tagging, and continue with step 3.
 
 ## 3. Verify the package
 
@@ -114,8 +160,8 @@ and [publishing guide](https://doc.rust-lang.org/cargo/reference/publishing.html
 
 ## 5. Tag and announce
 
-`make_release.sh` offers the tag and its push at the end of a run. To do it by
-hand, after confirming publication, tag the same commit:
+`make_release.sh` creates and pushes the tag after successful publication as
+part of the confirmed release. To do it by hand, tag the same commit:
 
 ```sh
 git tag -a v0.1.1 -m "sundiald 0.1.1"

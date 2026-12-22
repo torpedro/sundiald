@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Verify releases in an isolated temporary clone before a single confirmation to
+  commit, push, publish, and tag. Add release-helper dry runs and resumable releases.
+
 ## 0.1.6 - 2026-11-28
 
 ## 0.1.5 - 2026-09-28

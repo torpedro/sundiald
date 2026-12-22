@@ -7,7 +7,7 @@ mod state;
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::client_config::ClientOptions;

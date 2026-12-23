@@ -55,8 +55,8 @@ Clippy. Start on `main` with a clean working tree and full Git history. Local
 updates and push them before starting.
 
 ```sh
-./scripts/make_release.sh patch --dry-run
-./scripts/make_release.sh patch
+./release/make_release.py patch --dry-run
+./release/make_release.py patch
 ```
 
 Use `minor`, `major`, or an explicit version instead of `patch`, or omit the
@@ -90,7 +90,7 @@ may leave a release commit, upload, or tag already completed.
 To continue after such a stop, keep the release commit at HEAD and run:
 
 ```sh
-./scripts/make_release.sh --resume
+./release/make_release.py --resume
 ```
 
 Resume repeats verification without bumping the version. If crates.io already
@@ -160,7 +160,7 @@ and [publishing guide](https://doc.rust-lang.org/cargo/reference/publishing.html
 
 ## 5. Tag and announce
 
-`make_release.sh` creates and pushes the tag after successful publication as
+`release/make_release.py` creates and pushes the tag after successful publication as
 part of the confirmed release. To do it by hand, tag the same commit:
 
 ```sh

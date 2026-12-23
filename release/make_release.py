@@ -1,13 +1,17 @@
-"""Interactive release helper. Run through make_release.sh from the checkout."""
+#!/usr/bin/env python3
+"""Interactive release helper. Run it as ./release/make_release.py."""
 
 import argparse
 from contextlib import contextmanager
 import datetime
+import getpass
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -15,8 +19,34 @@ import tempfile
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-# The crate this script releases; everything else in the file is shared between projects.
+# Project settings. Everything after this block is shared, unchanged, between the
+# projects that use this script: when copying it, change only these values.
+
+# Release name, used for the commit and tag titles and the repository URL.
 NAME = "sundiald"
+# Crates published together at one version. Cargo uploads them in dependency order.
+CRATES = [NAME]
+# Command that sets the version in the release clone, with "{version}" replaced,
+# or None to rewrite the [package] version in Cargo.toml.
+SET_VERSION = None
+# The only files a release commit may change.
+RELEASE_FILES = {"Cargo.toml", "Cargo.lock", "CHANGELOG.md"}
+# Checks run in the release clone before package verification: (title, command).
+CHECKS = [
+    ("Formatting", ["cargo", "fmt", "--all", "--check"]),
+    ("Clippy", ["cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"]),
+    ("Tests", ["cargo", "test", "--locked", "--all-targets"]),
+]
+# Python distributions uploaded to PyPI after the crates, or None. For example:
+# {"project": "example-client",
+#  "build": ["uv", "build", "--project", "clients/python", "--out-dir", "dist"],
+#  "files": ["dist/example_client-{version}-py3-none-any.whl",
+#            "dist/example_client-{version}.tar.gz"],
+#  "token_file": "pypi_token"}
+# "build" runs in the release clone and must produce "files" there. "token_file" is
+# optional: an untracked file at the checkout root whose first line is the token.
+# Without it the token is asked for.
+PYPI = None
 
 
 def require(condition, message):
@@ -39,8 +69,19 @@ def confirm(question):
             return answer.startswith("y")
 
 
-def step(number, title):
-    print(f"\n[{number}/8] {title}", flush=True)
+def steps():
+    return ["Checking repository", "Checking version", *(title for title, _ in CHECKS),
+            "Package verification", *(["Python distributions"] if PYPI else []),
+            "Release commit and crates.io", *(["PyPI"] if PYPI else []), "Git tag"]
+
+
+def step(title):
+    names = steps()
+    print(f"\n[{names.index(title) + 1}/{len(names)}] {title}", flush=True)
+
+
+def user_agent():
+    return {"User-Agent": f"{NAME}-release (github.com/torpedro/{NAME})"}
 
 
 def version_key(version):
@@ -83,9 +124,10 @@ def choose(current, choice):
 def manifest_version(cwd="."):
     data = subprocess.check_output(
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=cwd)
-    package, = json.loads(data)["packages"]
-    require(package["name"] == NAME, f"Expected the {NAME} crate.")
-    return package["version"]
+    versions = {package["name"]: package["version"] for package in json.loads(data)["packages"]}
+    require(sorted(versions) == sorted(CRATES), f"Expected the crates {', '.join(CRATES)}.")
+    require(len(set(versions.values())) == 1, f"Crate versions differ: {versions}")
+    return versions[CRATES[0]]
 
 
 def check_tree(commit):
@@ -135,25 +177,37 @@ def check_tags(tag, commit, resume, env):
     return bool(local), bool(remote)
 
 
-def published(version, commit, resume):
-    url = f"https://crates.io/api/v1/crates/{NAME}/{version}"
-    request = Request(url, headers={"User-Agent": f"{NAME}-release (github.com/torpedro/{NAME})"})
+def published(crate, version, commit, resume):
+    url = f"https://crates.io/api/v1/crates/{crate}/{version}"
     try:
-        with urlopen(request, timeout=30) as response:
+        with urlopen(Request(url, headers=user_agent()), timeout=30) as response:
             json.load(response)
     except HTTPError as error:
         if error.code == 404:
             return False
         raise
-    require(resume, f"{NAME} {version} is already published.")
+    require(resume, f"{crate} {version} is already published.")
     # A matching version alone is not proof that we published this commit.
-    archive = f"{NAME}-{version}"
-    with urlopen(f"https://static.crates.io/crates/{NAME}/{archive}.crate", timeout=30) as response:
+    archive = f"{crate}-{version}"
+    with urlopen(f"https://static.crates.io/crates/{crate}/{archive}.crate", timeout=30) as response:
         with tarfile.open(fileobj=io.BytesIO(response.read()), mode="r:gz") as package:
             info = json.load(package.extractfile(f"{archive}/.cargo_vcs_info.json"))["git"]
     require(info["sha1"] == commit and not info.get("dirty"),
-            "Published crate does not match the release commit.")
+            f"Published crate {crate} does not match the release commit.")
     return True
+
+
+def pypi_files(version):
+    """Map each file PyPI holds for this version to its SHA-256; None if it has none."""
+    url = f"https://pypi.org/pypi/{PYPI['project']}/{version}/json"
+    try:
+        with urlopen(Request(url, headers=user_agent()), timeout=30) as response:
+            data = json.load(response)
+    except HTTPError as error:
+        if error.code == 404:
+            return None
+        raise
+    return {file["filename"]: file["digests"]["sha256"] for file in data["urls"]} or None
 
 
 def notes(base):
@@ -164,18 +218,22 @@ def notes(base):
 
 
 def prepare(root, current, target):
-    manifest = root / "Cargo.toml"
-    content, count = re.subn(
-        rf'(?m)^version = "{re.escape(current)}"$', f'version = "{target}"',
-        manifest.read_text(), count=1)
-    require(count, "Could not locate package version.")
-    manifest.write_text(content)
+    env = verification_environment(root)
+    if SET_VERSION:
+        run(*(part.format(version=target) for part in SET_VERSION), cwd=root, env=env)
+    else:
+        manifest = root / "Cargo.toml"
+        content, count = re.subn(
+            rf'(?m)^version = "{re.escape(current)}"$', f'version = "{target}"',
+            manifest.read_text(), count=1)
+        require(count, "Could not locate package version.")
+        manifest.write_text(content)
     changelog = root / "CHANGELOG.md"
     heading = "## Unreleased\n"
     if changelog.exists() and heading in changelog.read_text():
         section = f"{heading}\n## {target} - {datetime.date.today()}\n"
         changelog.write_text(changelog.read_text().replace(heading, section, 1))
-    run("cargo", "check", "--quiet", cwd=root, env=verification_environment(root))
+    run("cargo", "check", "--quiet", cwd=root, env=env)
     require(manifest_version(root) == target, "Version update failed.")
 
 
@@ -185,22 +243,34 @@ def verification_environment(root):
     return dict(os.environ, CARGO_TARGET_DIR=str(root / "target"))
 
 
-def verify(root, resume):
+def packages(crates):
+    return [argument for crate in crates for argument in ("--package", crate)]
+
+
+def verify(root, resume, target, dist):
+    """Run the checks in the clone; return the Python distributions, copied to dist."""
     env = verification_environment(root)
-    step(3, "Formatting")
-    run("cargo", "fmt", "--all", "--check", cwd=root, env=env)
-    step(4, "Clippy")
-    run("cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings", cwd=root, env=env)
-    step(5, "Tests")
-    run("cargo", "test", "--locked", "--all-targets", cwd=root, env=env)
-    step(6, "Package verification")
+    for title, command in CHECKS:
+        step(title)
+        run(*command, cwd=root, env=env)
+    step("Package verification")
     # Only the disposable clone may contain an uncommitted version bump.
     run("cargo", "publish", "--dry-run", "--locked", "--registry", "crates-io",
-        *([] if resume else ["--allow-dirty"]), cwd=root, env=env)
+        *packages(CRATES), *([] if resume else ["--allow-dirty"]), cwd=root, env=env)
+    if not PYPI:
+        return []
+    step("Python distributions")
+    run(*PYPI["build"], cwd=root, env=env)
+    built = []
+    for name in PYPI["files"]:
+        source = root / name.format(version=target)
+        require(source.is_file(), f"The Python build did not produce {source.relative_to(root)}.")
+        built.append(Path(shutil.copy2(source, dist / source.name)))
+    return built
 
 
-def publish():
-    command = ["cargo", "publish", "--locked", "--registry", "crates-io"]
+def publish(crates):
+    command = ["cargo", "publish", "--locked", "--registry", "crates-io", *packages(crates)]
     auth_error = False
     with subprocess.Popen(command, stderr=subprocess.PIPE, text=True, errors="replace") as cargo:
         for line in cargo.stderr:
@@ -210,27 +280,51 @@ def publish():
     if cargo.returncode and auth_error:
         sys.exit(
             "\nRelease stopped: check your crates.io credentials and publishing permissions.\n"
-            f"Create a token allowed to publish updates to {NAME} at https://crates.io/settings/tokens\n"
+            f"Create a token allowed to publish updates to {', '.join(CRATES)} at "
+            "https://crates.io/settings/tokens\n"
             "Then run these commands, pasting the token only at Cargo's login prompt:\n\n"
             "  unset CARGO_REGISTRY_TOKEN\n"
             "  cargo login --registry crates-io\n"
-            "  ./scripts/make_release.sh --resume\n\n"
+            "  ./release/make_release.py --resume\n\n"
             "Keep the release commit at HEAD. Do not bump the version again."
         )
     if cargo.returncode:
         raise subprocess.CalledProcessError(cargo.returncode, command)
 
 
+def pypi_token():
+    name = PYPI.get("token_file")
+    if name and Path(name).is_file():
+        tracked = subprocess.run(["git", "ls-files", "--error-unmatch", "--", name],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        require(tracked.returncode != 0,
+                f"{name} is tracked by git: remove it with git rm --cached and revoke the token.")
+        token = next(iter(Path(name).read_text().splitlines()), "").strip()
+        require(token, f"{name} is empty.")
+        print(f"Using the PyPI token from {name}.")
+        return token
+    token = getpass.getpass("PyPI token: ").strip()
+    require(token, "No PyPI token given.")
+    return token
+
+
+def upload_python(files, token):
+    # The token goes only to uv, never into this process's environment or arguments.
+    run("uv", "publish", *map(str, files), env=dict(os.environ, UV_PUBLISH_TOKEN=token))
+
+
 def main():
-    parser = argparse.ArgumentParser(prog="./scripts/make_release.sh", description=__doc__)
+    parser = argparse.ArgumentParser(prog="./release/make_release.py", description=__doc__)
     parser.add_argument("bump", nargs="?", help="patch, minor, major, or a version")
     parser.add_argument("--dry-run", action="store_true", help="verify in a temporary clone only")
     parser.add_argument("--resume", action="store_true", help="continue a release commit at HEAD")
     args = parser.parse_args()
     if args.resume and args.bump:
         parser.error("--resume takes no version")
+    # Everything below works on the checkout this file belongs to.
+    os.chdir(Path(__file__).resolve().parent.parent)
 
-    step(1, "Checking repository")
+    step("Checking repository")
     commit = git("rev-parse", "HEAD")
     check_tree(commit)
     with remote_session() as env:
@@ -238,27 +332,35 @@ def main():
 
 
 def release(args, commit, env):
+    # Holds the verified Python distributions until they are uploaded.
+    with tempfile.TemporaryDirectory(prefix=f"{NAME}-dist-") as dist:
+        run_release(args, commit, env, Path(dist))
+
+
+def run_release(args, commit, env, dist):
     remote = remote_main(env)
     base = git("rev-parse", "HEAD^") if args.resume else commit
     require(remote in (base, commit), "Synchronize main with origin/main first.")
     require(git("rev-parse", "--is-shallow-repository") == "false", "Fetch full history first.")
 
-    step(2, "Checking version")
+    step("Checking version")
     current = manifest_version()
     print(f"Current version: {current}")
     target = current if args.resume else choose(current, args.bump)
     tag = f"v{target}"
     title = f"{NAME} {target}"
-    files = {"Cargo.toml", "Cargo.lock", "CHANGELOG.md"}
     if args.resume:
         version_key(target)
         changed = set(git("diff", "--name-only", base, commit).splitlines())
         require(git("log", "-1", "--format=%s") == title and
-                "Cargo.toml" in changed and changed <= files,
+                "Cargo.toml" in changed and changed <= RELEASE_FILES,
                 f"Expected a release commit named '{title}' at HEAD.")
     local_tag, remote_tag = check_tags(tag, commit, args.resume, env)
-    uploaded = published(target, commit, args.resume)
-    require(uploaded or not (local_tag or remote_tag), "Tag exists without a published crate.")
+    uploaded = [crate for crate in CRATES if published(crate, target, commit, args.resume)]
+    pending = [crate for crate in CRATES if crate not in uploaded]
+    remote_python = pypi_files(target) if PYPI else None
+    require(args.resume or not remote_python, f"{PYPI and PYPI['project']} {target} is already on PyPI.")
+    require(not pending or not (local_tag or remote_tag), "Tag exists without published crates.")
     body = notes(base)
     print(f"\n{title} ({tag}, main)\n\n{body}", flush=True)
 
@@ -269,9 +371,10 @@ def release(args, commit, env):
         require(git("rev-parse", "HEAD", cwd=root) == commit, "Source changed during clone.")
         if not args.resume:
             prepare(root, current, target)
-        verify(root, args.resume)
+        built = verify(root, args.resume, target, dist)
         changes = set(git("diff", "HEAD", "--name-only", cwd=root).splitlines())
-        require(changes <= files and (not changes if args.resume else "Cargo.toml" in changes),
+        require(changes <= RELEASE_FILES and
+                (not changes if args.resume else "Cargo.toml" in changes),
                 "Unexpected changes during verification.")
         if changes:
             run("git", "add", "--", *sorted(changes), cwd=root)
@@ -280,21 +383,37 @@ def release(args, commit, env):
         if patch:
             print(patch.decode())
 
+    # Files already on PyPI must be the ones just built from this commit.
+    python = []
+    for path in built:
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        if remote_python and path.name in remote_python:
+            require(remote_python[path.name] == digest,
+                    f"{path.name} on PyPI does not match the release commit.")
+        else:
+            python.append(path)
+    require(not python or not (local_tag or remote_tag),
+            "Tag exists without published Python distributions.")
+
     push_main = not args.resume or remote != commit
     actions = []
     if not args.resume:
         actions.append(f"Commit {current} -> {target} ({', '.join(sorted(changes))})")
     if push_main:
         actions.append("Push release commit to origin/main")
-    if not uploaded:
-        actions.append(f"Publish {title} to crates.io (irreversible)")
+    if pending:
+        actions.append(f"Publish {', '.join(pending)} {target} to crates.io (irreversible)")
+    if python:
+        actions.append(f"Publish {', '.join(path.name for path in python)} to PyPI (irreversible)")
     if not remote_tag:
         if not local_tag:
             actions.append(f"Create annotated tag {tag}")
         actions.append(f"Push {tag} to origin")
 
     print(f"\n{title} | main | {tag}")
-    print("Passed: formatting, Clippy, tests, package verification.")
+    passed = [*(name for name, _ in CHECKS), "Package verification",
+              *(["Python distributions"] if PYPI else [])]
+    print(f"Passed: {', '.join(passed)}.")
     for index, action in enumerate(actions, 1):
         print(f"  {index}. {action}")
     if not actions:
@@ -306,14 +425,16 @@ def release(args, commit, env):
     if not confirm("Proceed with release?"):
         print("Release cancelled. No changes made.")
         return
+    # Ask before anything changes, so the rest of the release runs unattended.
+    token = pypi_token() if python else None
 
-    step(7, "Release commit and crates.io")
+    step("Release commit and crates.io")
     if not args.resume:
         check_tree(commit)
         run("git", "apply", "--index", "-", input=patch)
         run("git", "commit", "--only", "-m", title, "--", *sorted(changes))
         commit = git("rev-parse", "HEAD")
-    print("To continue after a stop: ./scripts/make_release.sh --resume", flush=True)
+    print("To continue after a stop: ./release/make_release.py --resume", flush=True)
     check_tree(commit)
     require(git("rev-parse", "HEAD^{tree}") == verified_tree,
             "Commit differs from verified source. Inspect changes before resuming.")
@@ -321,15 +442,24 @@ def release(args, commit, env):
         require(remote_main(env) == base, "Remote main changed; stopping.")
         run("git", "push", "--no-follow-tags", "origin", f"{commit}:refs/heads/main", env=env)
     require(remote_main(env) == commit, "Release commit is not on origin/main.")
-    if not uploaded:
+    if pending:
         check_tree(commit)
         require(remote_main(env) == commit, "Remote main changed; stopping.")
         check_tags(tag, commit, False, env)
-        publish()
+        publish(pending)
     else:
-        print("Published crate matches HEAD; skipping upload.")
+        print("Published crates match HEAD; skipping upload.")
 
-    step(8, "Git tag")
+    if PYPI:
+        step("PyPI")
+        if python:
+            check_tree(commit)
+            check_tags(tag, commit, False, env)
+            upload_python(python, token)
+        else:
+            print("Published Python distributions match HEAD; skipping upload.")
+
+    step("Git tag")
     check_tree(commit)
     local_now, remote_now = check_tags(tag, commit, True, env)
     if not remote_now:
@@ -338,8 +468,10 @@ def release(args, commit, env):
         if not local_now:
             run("git", "tag", "-a", tag, commit, "-m", title)
         run("git", "push", "--no-follow-tags", "origin", f"refs/tags/{tag}", env=env)
-    print(f"Published {title}: https://crates.io/crates/{NAME}/{target}\n"
-          f"Source: {tag} at {commit[:12]}")
+    print(f"Published {title}: https://crates.io/crates/{NAME}/{target}")
+    if PYPI:
+        print(f"PyPI: https://pypi.org/project/{PYPI['project']}/{target}/")
+    print(f"Source: {tag} at {commit[:12]}")
 
 
 if __name__ == "__main__":

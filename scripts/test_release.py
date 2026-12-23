@@ -13,7 +13,7 @@ import tarfile
 import unittest
 from unittest.mock import patch
 
-import release
+import rust_release as release
 
 
 class ReleaseTests(unittest.TestCase):

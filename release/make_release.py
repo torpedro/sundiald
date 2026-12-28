@@ -272,7 +272,11 @@ def verify(root, resume, target, dist):
 def publish(crates):
     command = ["cargo", "publish", "--locked", "--registry", "crates-io", *packages(crates)]
     auth_error = False
-    with subprocess.Popen(command, stderr=subprocess.PIPE, text=True, errors="replace") as cargo:
+    # Cargo rebuilds the package before uploading. In the checkout's target directory
+    # that would replace the development binary with one it never sees as out of date.
+    with (tempfile.TemporaryDirectory(prefix=f"{NAME}-publish-") as target,
+          subprocess.Popen(command, stderr=subprocess.PIPE, text=True, errors="replace",
+                           env=dict(os.environ, CARGO_TARGET_DIR=target)) as cargo):
         for line in cargo.stderr:
             sys.stderr.write(line)
             if re.search(r"authentication failed|no token found|status 40[13]\b", line, re.I):

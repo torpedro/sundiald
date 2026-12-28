@@ -36,8 +36,7 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Run Clippy
-        # Keep existing warnings visible until the lint backlog is resolved.
-        run: cargo clippy --all-targets --locked
+        run: cargo clippy --all-targets --locked -- -D warnings
       - name: Run tests
         run: cargo test --locked
 

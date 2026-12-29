@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Drop Windows support. `sundiald` now builds only on Unix systems; Linux and macOS
+  are supported.
+
 ## 0.1.7 - 2026-12-22
 
 - Verify releases in an isolated temporary clone before a single confirmation to

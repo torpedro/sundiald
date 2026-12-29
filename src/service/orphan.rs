@@ -43,7 +43,6 @@ fn orphan_candidate(job: &JobState) -> Option<OrphanCandidate> {
     })
 }
 
-#[cfg(unix)]
 fn process_group_exists(pid: u32) -> bool {
     let Ok(pgid) = libc::pid_t::try_from(pid) else {
         return false;
@@ -53,11 +52,6 @@ fn process_group_exists(pid: u32) -> bool {
         || std::io::Error::last_os_error()
             .raw_os_error()
             .is_some_and(|code| code == libc::EPERM)
-}
-
-#[cfg(not(unix))]
-fn process_group_exists(_pid: u32) -> bool {
-    false
 }
 
 #[cfg(test)]

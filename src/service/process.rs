@@ -90,7 +90,6 @@ impl SignalKind {
         }
     }
 
-    #[cfg(unix)]
     fn libc_signal(self) -> libc::c_int {
         match self {
             Self::Term => libc::SIGTERM,
@@ -350,7 +349,6 @@ async fn run_job_inner(
     // and everything it spawned (e.g. `sleep` inside `sh -c "sleep 10"`) at
     // once. Without this, signaling just the shell's pid can kill `sh`
     // while leaving its children running as orphans.
-    #[cfg(unix)]
     command.process_group(0);
     let child = command
         .spawn()
@@ -676,7 +674,6 @@ async fn run_job_inner(
     })
 }
 
-#[cfg(unix)]
 fn process_is_missing(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
@@ -686,12 +683,6 @@ fn process_is_missing(error: &anyhow::Error) -> bool {
     })
 }
 
-#[cfg(not(unix))]
-fn process_is_missing(_error: &anyhow::Error) -> bool {
-    false
-}
-
-#[cfg(unix)]
 fn send_signal(pid: u32, signal: SignalKind) -> Result<()> {
     // Negative pid targets the whole process group (see process_group(0) at
     // spawn time), so this reaches the shell and anything it spawned, not
@@ -703,11 +694,6 @@ fn send_signal(pid: u32, signal: SignalKind) -> Result<()> {
         Err(std::io::Error::last_os_error())
             .with_context(|| format!("failed to send {} to process group {pid}", signal.name()))
     }
-}
-
-#[cfg(not(unix))]
-fn send_signal(_pid: u32, signal: SignalKind) -> Result<()> {
-    anyhow::bail!("{} is not supported on this platform", signal.name())
 }
 
 async fn copy_stream(
@@ -1258,7 +1244,6 @@ mod tests {
         count
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn job_completes_when_a_background_process_keeps_its_output_open() {
         let temp = tempfile::tempdir().unwrap();
@@ -1313,7 +1298,6 @@ mod tests {
         assert!(service_log.contains("job_stream_still_open job=spawner stream=stdout"));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn signals_do_not_postpone_the_overrun_alert() {
         let temp = tempfile::tempdir().unwrap();
@@ -1367,8 +1351,6 @@ mod tests {
         assert_eq!(count_alert_events(&alert).await, 1);
     }
 
-    // Signalling a process group is unix-only; the stub returns an error elsewhere.
-    #[cfg(unix)]
     #[tokio::test]
     async fn expected_service_sigterm_records_success_without_alerting() {
         let temp = tempfile::tempdir().unwrap();
@@ -1433,7 +1415,6 @@ mod tests {
         assert!(!alert.event_dir.exists());
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn run_job_inner_accepts_sigkill_after_ignored_sigterm() {
         let temp = tempfile::tempdir().unwrap();

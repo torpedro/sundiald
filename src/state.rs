@@ -216,17 +216,11 @@ fn state_write_lock(path: &Path) -> Arc<Mutex<()>> {
     )
 }
 
-#[cfg(unix)]
 async fn sync_directory(path: &Path) -> std::io::Result<()> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || std::fs::File::open(path)?.sync_all())
         .await
         .map_err(std::io::Error::other)?
-}
-
-#[cfg(not(unix))]
-async fn sync_directory(_path: &Path) -> std::io::Result<()> {
-    Ok(())
 }
 
 fn state_path(state_dir: &Path) -> PathBuf {

@@ -1,3 +1,6 @@
+#[cfg(not(unix))]
+compile_error!("sundiald supports Linux and macOS only");
+
 mod cli;
 mod client_config;
 mod config;

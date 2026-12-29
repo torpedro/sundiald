@@ -398,7 +398,6 @@ mod tests {
         assert!(!body.contains("alert_file"));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn alert_command_is_killed_when_it_times_out() {
         let command = AlertCommandConfig {

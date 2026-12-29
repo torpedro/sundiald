@@ -675,8 +675,7 @@ fn write_file_atomically(path: &Path, contents: &[u8]) -> std::io::Result<()> {
         file.sync_all()?;
         drop(file);
         fs::rename(&temp_path, &target)?;
-        // Make the rename itself durable (not supported on Windows).
-        #[cfg(unix)]
+        // Make the rename itself durable.
         fs::File::open(dir)?.sync_all()?;
         Ok(())
     })();
@@ -1526,7 +1525,6 @@ jobs:
         assert_eq!(std::fs::read_to_string(&external_path).unwrap(), external);
     }
 
-    #[cfg(unix)]
     #[test]
     fn load_and_ensure_ids_keeps_symlinks_and_permissions_and_leaves_no_temp_files() {
         use std::os::unix::fs::{PermissionsExt, symlink};
@@ -1597,9 +1595,6 @@ alert:
         assert_eq!(config.alert.event_dir, base.join("alerts"));
     }
 
-    // Both the generated sample and the placeholder substitution below key off
-    // HOME, which is not set on Windows.
-    #[cfg(unix)]
     #[test]
     fn sample_config_matches_example_file() {
         // Keeps sample_config(), the README snippet, and examples/sundiald.yaml

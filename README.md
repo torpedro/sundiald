@@ -4,6 +4,8 @@
 
 ## Install
 
+`sundiald` runs on Linux and macOS. Windows is not supported.
+
 Install from crates.io with Rust and Cargo:
 
 ```sh
@@ -20,7 +22,7 @@ cargo run -- daemon
 
 The daemon selects an explicit `--config <path>` or `SUNDIALD_CONFIG` first, then the user file at `$XDG_CONFIG_HOME/sundiald/config.yaml` (or `~/.config/sundiald/config.yaml` when XDG is unset or invalid), then `/etc/sundiald/config.yaml`. Client commands use the same discovery order with `--client-config`, `SUNDIALD_CLIENT_CONFIG`, and the filename `client.yaml`.
 
-Job state (status, last run, exit code) persists atomically in `state_dir/state.json` and is reloaded on startup, so `status` reflects history across restarts. A job that was `running` when the service last stopped is marked `interrupted`, since its process died with the previous instance and its actual outcome is unknown. On Unix, if sundiald sees that the previous run's process group is still present during startup, it writes an alert for the orphaned process group but does not kill it automatically.
+Job state (status, last run, exit code) persists atomically in `state_dir/state.json` and is reloaded on startup, so `status` reflects history across restarts. A job that was `running` when the service last stopped is marked `interrupted`, since its process died with the previous instance and its actual outcome is unknown. If sundiald sees that the previous run's process group is still present during startup, it writes an alert for the orphaned process group but does not kill it automatically.
 
 Run history is recorded in a WAL-mode SQLite database at `state_dir/history.sqlite3`. Each job or service process inserts a row when triggered, including the trigger time and trigger kind; when the process finishes, that row is updated with finish time, duration in milliseconds, and exit code. A process that fails to start still gets a history row with a finish time and duration, but no exit code. On daemon startup, unfinished rows left by a previous process are finalized with an `interrupted` status.
 

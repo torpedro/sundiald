@@ -353,13 +353,11 @@ pub async fn run(mut config: SundialdConfig, config_path: PathBuf) -> Result<()>
     }
 }
 
-#[cfg(unix)]
 struct ShutdownSignals {
     interrupt: tokio::signal::unix::Signal,
     terminate: tokio::signal::unix::Signal,
 }
 
-#[cfg(unix)]
 impl ShutdownSignals {
     fn new() -> Result<Self> {
         use tokio::signal::unix::{SignalKind as UnixSignalKind, signal};
@@ -377,23 +375,6 @@ impl ShutdownSignals {
             _ = self.interrupt.recv() => Ok("SIGINT"),
             _ = self.terminate.recv() => Ok("SIGTERM"),
         }
-    }
-}
-
-#[cfg(not(unix))]
-struct ShutdownSignals;
-
-#[cfg(not(unix))]
-impl ShutdownSignals {
-    fn new() -> Result<Self> {
-        Ok(Self)
-    }
-
-    async fn recv(&mut self) -> Result<&'static str> {
-        tokio::signal::ctrl_c()
-            .await
-            .context("failed to listen for interrupt signal")?;
-        Ok("interrupt signal")
     }
 }
 
